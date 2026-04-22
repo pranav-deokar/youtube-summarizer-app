@@ -20,10 +20,14 @@ export default function ResultDisplay({ result, onBookmark, onSaveNote, url }) {
       const res = await axios.get(
         `http://localhost:5000/api/transcript/${result.videoId}`
       );
+      if (!res.data.success || !res.data.transcript) {
+        alert("⚠️ " + (res.data.message || "Transcript not available for this video"));
+        return;
+      }
       setTranscript(res.data.transcript);
       setShowTranscript(true);
     } catch (err) {
-      alert("Could not fetch transcript");
+      alert("⚠️ Could not fetch transcript - this video may not have captions enabled");
     }
   };
 
@@ -180,6 +184,7 @@ export default function ResultDisplay({ result, onBookmark, onSaveNote, url }) {
           <QAPanel
             summary={result.summary}
             keyPoints={result.keyPoints}
+            title={result.title}
           />
         )}
       </div>

@@ -56,6 +56,11 @@ const Video = mongoose.model("Video", videoSchema);
 const Note = mongoose.model("Note", noteSchema);
 const Bookmark = mongoose.model("Bookmark", bookmarkSchema);
 
+import { execSync } from "child_process";
+import fs from "fs";
+import path from "path";
+import os from "os";
+
 // ========== UTILITIES ==========
 function getVideoId(url) {
   const regex = /(?:v=|\/)([0-9A-Za-z_-]{11}).*/;
@@ -63,19 +68,84 @@ function getVideoId(url) {
   return match ? match[1] : null;
 }
 
-// Simple transcript fetching (best effort)
-async function tryGetTranscript(videoId) {
+// Get video duration and metadata
+async function getVideoDuration(videoId) {
   try {
-    // Try to import and use youtube-transcript
-    const { getTranscript } = await import('youtube-transcript');
-    const transcript = await getTranscript(videoId);
+    const url = `https://www.youtube.com/watch?v=${videoId}`;
+    const command = `yt-dlp -j --skip-download "${url}" 2>nul`;
     
-    if (transcript && transcript.length > 0) {
-      return transcript.map(entry => entry.text).join(' ');
+    try {
+      const output = execSync(command, { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+      const data = JSON.parse(output);
+      return data.duration || 600; // Return duration in seconds, default to 10 mins
+    } catch (e) {
+      return 600; // Default 10 minutes
     }
+  } catch (error) {
+    return 600;
+  }
+}
+
+// Fetch transcript using yt-dlp (reliable method)
+async function tryGetTranscript(videoId) {
+  const tempDir = path.join(os.tmpdir(), 'youtube-subs');
+  
+  try {
+    // Create temp directory
+    if (!fs.existsSync(tempDir)) {
+      fs.mkdirSync(tempDir, { recursive: true });
+    }
+
+    const url = `https://www.youtube.com/watch?v=${videoId}`;
+    const outputTemplate = path.join(tempDir, '%(id)s.%(ext)s');
+    
+    // Use yt-dlp to fetch transcripts
+    const command = `yt-dlp --write-sub --sub-format vtt --skip-download --output "${outputTemplate}" "${url}" 2>&1`;
+    
+    try {
+      execSync(command, { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+      console.log("✅ yt-dlp transcript extraction started for", videoId);
+    } catch (cmdError) {
+      console.log("yt-dlp extraction info:", cmdError.message?.substring(0, 100) || "");
+    }
+
+    // Wait a bit for file to be created
+    await new Promise(r => setTimeout(r, 2000));
+
+    // Try to find subtitle files
+    const possibleFiles = [
+      path.join(tempDir, `${videoId}.en.vtt`),
+      path.join(tempDir, `${videoId}.vtt`),
+    ];
+
+    for (const subFile of possibleFiles) {
+      if (fs.existsSync(subFile)) {
+        try {
+          const vttContent = fs.readFileSync(subFile, 'utf-8');
+          // Parse VTT format - remove timestamps and formatting
+          const lines = vttContent.split('\n');
+          const transcript = lines
+            .filter(line => !line.includes('-->') && !line.startsWith('WEBVTT') && line.trim())
+            .map(line => line.trim())
+            .join(' ')
+            .trim();
+          
+          if (transcript.length > 50) {
+            console.log("✅ Transcript found:", transcript.substring(0, 80));
+            // Clean up
+            try { fs.unlinkSync(subFile); } catch (e) {}
+            return transcript;
+          }
+        } catch (e) {
+          console.log("Error reading subtitle file:", e.message);
+        }
+      }
+    }
+    
+    console.log("⚠️ No subtitle file found for", videoId);
     return null;
   } catch (error) {
-    console.log("Transcript not available:", error.message);
+    console.log("Transcript fetch error:", error.message);
     return null;
   }
 }
@@ -163,17 +233,41 @@ Format your response as JSON with keys: summary, keyPoints (array), difficultyLe
       parsedSummary.summary = summaryResponse;
     }
 
-    // Extract timestamps (simple extraction from transcript)
+    // Get actual video duration
+    const videoDuration = await getVideoDuration(videoId);
+    
+    // Generate timestamps from key points with actual video duration
     const timestamps = [];
-    const transcriptLines = transcript.split(".").slice(0, 5);
-    transcriptLines.forEach((line, idx) => {
-      if (line.trim().length > 20) {
+    if (parsedSummary.keyPoints && parsedSummary.keyPoints.length > 0) {
+      // Distribute timestamps evenly based on actual video duration
+      const interval = Math.floor(videoDuration / (parsedSummary.keyPoints.length + 1));
+      
+      parsedSummary.keyPoints.forEach((point, idx) => {
+        const seconds = (idx + 1) * interval;
+        const minutes = Math.floor(seconds / 60);
+        const secs = seconds % 60;
         timestamps.push({
-          time: `${idx * 2}:00`,
-          topic: line.trim().substring(0, 50)
+          time: `${minutes}:${String(secs).padStart(2, '0')}`,
+          topic: point.substring(0, 60)
+        });
+      });
+    } else {
+      // Fallback timestamps
+      timestamps.push({
+        time: "0:00",
+        topic: "Introduction"
+      });
+      if (videoDuration > 300) {
+        timestamps.push({
+          time: `${Math.floor(videoDuration / 3 / 60)}:00`,
+          topic: "Main Content"
         });
       }
-    });
+      timestamps.push({
+        time: `${Math.floor((videoDuration * 0.9) / 60)}:00`,
+        topic: "Summary & Conclusion"
+      });
+    }
 
     // Save to database
     try {
@@ -218,7 +312,11 @@ app.get("/api/transcript/:videoId", async (req, res) => {
     const transcriptData = await tryGetTranscript(videoId);
     
     if (!transcriptData) {
-      return res.status(400).json({ error: "Transcript not available for this video" });
+      return res.json({ 
+        success: false,
+        transcript: "",
+        message: "Transcript not available - this video may not have captions enabled" 
+      });
     }
 
     res.json({
@@ -226,24 +324,33 @@ app.get("/api/transcript/:videoId", async (req, res) => {
       transcript: transcriptData
     });
   } catch (error) {
-    res.status(500).json({ error: "Could not fetch transcript: " + error.message });
+    res.json({ 
+      success: false,
+      transcript: "",
+      message: "Could not fetch transcript: " + error.message 
+    });
   }
 });
 
 // Generate Q&A endpoint
 app.post("/api/qa", async (req, res) => {
   try {
-    const { summary, keyPoints, question } = req.body;
+    const { summary, keyPoints, question, title } = req.body;
 
     if (!question) return res.status(400).json({ error: "Question required" });
 
-    const qaPrompt = `Based on this video content:
+    const qaPrompt = `You are answering questions ONLY about this specific YouTube video:
+
+Video Title: ${title || "Video"}
 Summary: ${summary}
-Key Points: ${keyPoints.join(", ")}
+Key Points: 
+${keyPoints.map((p, i) => `${i + 1}. ${p}`).join("\n")}
 
-Answer this question: ${question}
+The user asks: "${question}"
 
-Provide a concise, accurate answer in 1-2 sentences.`;
+IMPORTANT: Only answer if the question is about THIS video's content. If the question is NOT about this video, respond with: "This question doesn't relate to the video content. Please ask something about the video above."
+
+Provide a concise, accurate answer in 1-2 sentences based ONLY on the video content provided.`;
 
     const answer = await callGemini(qaPrompt);
 

@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import axios from "axios";
 
-export default function QAPanel({ summary, keyPoints }) {
+export default function QAPanel({ summary, keyPoints, title }) {
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
   const [loading, setLoading] = useState(false);
@@ -16,6 +16,7 @@ export default function QAPanel({ summary, keyPoints }) {
         summary,
         keyPoints,
         question,
+        title,
       });
       
       const newEntry = {
